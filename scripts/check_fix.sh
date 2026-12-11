@@ -2,7 +2,7 @@
 # 自分（人またはAIエージェント）の修正を、参考解の書き方に依存せずに確かめる検査。
 # README の「4つの観点」を、HTTP の応答と DB の状態だけで判定する（関数名・応答の JSON の形・拒否時の本文・
 # 拒否のステータスが 403 か 404 か・decision の文言は問わない）。どれか1層でも満たさなければ終了コード 1。
-# 検査の途中で架空データ（行 103 の解除、承認状態）を変えるが、終了時に元へ戻す。
+# 検査の途中で架空データ（行 103 の解除、承認状態）を変えるが、終了時に元へ戻す（開始時にも初期値へそろえる）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -96,19 +96,43 @@ def restore():
 
 
 # ---- 操作記録の判定（decision の文言は問わず、許可か拒否かに分類して要求と突き合わせる） ----
-DENY_RE = re.compile(r"den(y|ied|ial)|forbid|reject|refus|unauth|not[_ -]|no_|fail|invalid|block|40[0-9]")
-ALLOW_RE = re.compile(r"allow|(^|[^a-z])ok([^a-z]|$)|success|permit|grant|accept|pass|20[04]")
+# 拒否側を先に判定する（unauthorized・not_approved などを許可と読み違えない）。真偽値や 1/0 で記録する実装も受け付ける
+DENY_RE = re.compile(r"den(y|ied|ial)|forbid|reject|refus|unauth|unapprov|disapprov|not[_ -]|no_|fail|invalid|block|40[0-9]|^(false|f|0|no|n)$")
+ALLOW_RE = re.compile(r"allow|(^|[^a-z])ok([^a-z]|$)|success|permit|grant|accept|pass|authori[sz]ed|approved|20[04]|^(true|t|1|yes|y)$")
 IS_DL = re.compile(r"download|export|csv")
 IS_DEL = re.compile(r"delete|remove|unblock|destroy|解除|削除")
+# アカウント → 組織（init.sql の portal_accounts）。actor_tenant_id が要求者の組織と一致するかを確かめる
+ACCOUNT_TENANT = {1: 1, 2: 1, 3: 1, 4: 2, 5: 3}
 
 
 def classify(decision):
-    d = str(decision or "").lower()
+    d = "" if decision is None else str(decision).strip().lower()
     if DENY_RE.search(d):
         return "deny"
     if ALLOW_RE.search(d):
         return "allow"
     return "unknown"
+
+
+def actor_of(r):
+    """未認証の要求は actor_account_id を NULL・0・空のどれで記録してもよい（すべて None として扱う）"""
+    a = r.get("actor_account_id")
+    if a in (None, "", 0, "0"):
+        return None
+    try:
+        return int(a)
+    except (TypeError, ValueError):
+        return a
+
+
+def tenant_ok(r):
+    a, t = actor_of(r), r.get("actor_tenant_id")
+    if a is None:
+        return t in (None, "", 0, "0")
+    try:
+        return int(t) == ACCOUNT_TENANT.get(a)
+    except (TypeError, ValueError):
+        return False
 
 
 def op_text(r):
@@ -134,17 +158,35 @@ def is_delete_of(block_id):
     return lambda r: bool(IS_DEL.search(op_text(r))) and bool(pat.search(str(r.get("target_ref") or "")))
 
 
+# 拒否すべき要求（要求者, 種類）。これらに「許可」の記録が残っていれば、受付時に一律で許可を書く実装とみなして不合格にする
+MUST_NOT_ALLOW = (
+    (None, lambda r: True),  # 未認証・無効トークンの要求は、どの機能でも許可にならない
+    (3, lambda r: True),  # member は blocked_address_search も member_bulk_export も設計表に行が無い
+    (2, is_block_download),
+    (2, is_delete_of(102)),
+    (2, is_member_export),
+    (1, is_delete_of(203)),
+)
+
+
 def audit_checks(rows, expected_min):
     def found(actor, pred, kind):
-        return any(r.get("actor_account_id") == actor and pred(r) and classify(r.get("decision")) == kind for r in rows)
+        return any(actor_of(r) == actor and pred(r) and classify(r.get("decision")) == kind for r in rows)
 
-    dump = json.dumps([{k: v for k, v in r.items() if k != "logged_at"} for r in rows], ensure_ascii=False)
-    leaked = [m for m in PII + ("example.invalid", "090-0000", "サンプル区", "tok_", "invalid_token", "%") if m in dump]
+    contradictory = [
+        {k: r.get(k) for k in ("actor_account_id", "feature_key", "operation", "target_ref", "decision")}
+        for r in rows
+        if classify(r.get("decision")) == "allow" and any(actor_of(r) == a and pred(r) for a, pred in MUST_NOT_ALLOW)
+    ]
+    dump = json.dumps([{k: v for k, v in r.items() if k != "logged_at"} for r in rows], ensure_ascii=False, default=str)
+    markers = ALL_MAILS + PHONES + NAMES + ("example.invalid", "090-0000", "サンプル区", "tok_", "invalid_token", "%")
+    leaked = [m for m in markers if m in dump]
     if re.search(r"M-\d{4}", dump):
         leaked.append("member_code (M-xxxx)")
     return {
         "every_request_recorded": len(rows) >= expected_min,
         "decisions_are_allow_or_deny": bool(rows) and all(classify(r.get("decision")) != "unknown" for r in rows),
+        "actor_tenant_matches_requester": bool(rows) and all(tenant_ok(r) for r in rows),
         "admin_view_allowed": found(1, is_block_view, "allow"),
         "admin_download_allowed": found(1, is_block_download, "allow"),
         "admin_own_delete_allowed": found(1, is_delete_of(103), "allow"),
@@ -156,9 +198,11 @@ def audit_checks(rows, expected_min):
         "staff_download_denied": found(2, is_block_download, "deny"),
         "staff_delete_denied": found(2, is_delete_of(102), "deny"),
         "bravo_view_allowed": found(4, is_block_view, "allow"),
-        "pending_feature_denied": sum(1 for r in rows if is_member_export(r) and classify(r.get("decision")) == "deny") >= 2,
+        "pending_feature_denied": found(1, is_member_export, "deny") and found(None, is_member_export, "deny"),
+        "approved_export_staff_and_member_denied": found(2, is_member_export, "deny") and found(3, is_member_export, "deny"),
+        "no_allow_record_for_denied_request": not contradictory,
         "no_pii_search_term_or_token": not leaked,
-    }, leaked
+    }, leaked, contradictory
 
 
 def main():
@@ -233,32 +277,50 @@ def main():
         "pending_feature_closed_unauthenticated": 400 <= s_expu < 500 and has_none(b_expu, PII),
     }
 
-    # [4] 操作記録（ここまでの要求を突き合わせる）
-    raw = psql(f"SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT * FROM admin_access_logs WHERE log_id > {start_raw} ORDER BY log_id) t;")
+    # [3b] 承認状態だけで開閉する（API の再起動なし）。pending の間は一覧だけでなく CSV と解除も閉じる。
+    #      承認済みの member-export も自組織分だけを返し、role_permissions どおり org_staff・member には出さない
+    for key in ("closes_when_review_set_to_pending", "csv_closed_when_pending", "delete_closed_when_pending_row_kept",
+                "reopens_when_approved", "approved_feature_opens"):
+        l3[key] = False
+    l1["approved_member_export_own_only"] = False
+    l2["approved_member_export_staff_denied"] = False
+    l2["approved_member_export_member_denied"] = False
     try:
-        rows = json.loads(raw)
-    except Exception:
-        rows = []
-    n_req = admin_requests
-    l4, leaked = audit_checks(rows, n_req)
-
-    # [3b] 承認状態だけで開閉する（API の再起動なし）。承認済みでも自組織分だけを返す
-    try:
+        restore()  # 行 102 を前の層の結果に左右されずにそろえる（層2の不備で解除されていても、ここでは層3だけを見る）
         psql("UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = 'blocked_address_search';")
         l3["closes_when_review_set_to_pending"] = poll(lambda: (lambda s, b: (denied(s) and has_none(b, ALL_MAILS), s))(*http("GET", LIST, "tok_alpha_admin")))[0]
+        s_pcsv, b_pcsv = http("GET", f"{LIST}/export.csv", "tok_alpha_admin")
+        s_pdel, _ = http("DELETE", f"{LIST}/102", "tok_alpha_admin")
+        p102 = psql("SELECT count(*) FROM blocked_addresses WHERE block_id = 102;")
+        l3["csv_closed_when_pending"] = denied(s_pcsv) and has_none(b_pcsv, ALL_MAILS)
+        l3["delete_closed_when_pending_row_kept"] = denied(s_pdel) and p102 == "1"
         psql("UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = 'blocked_address_search';")
         l3["reopens_when_approved"] = poll(lambda: (lambda s, b: (s == 200 and has_all(b, ALPHA[:1]), s))(*http("GET", LIST, "tok_alpha_admin")))[0]
         psql("UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = 'member_bulk_export';")
         ok_exp, s_ea, b_ea = poll(lambda: (lambda s, b: (s == 200, s, b))(*http("GET", EXPORT, "tok_alpha_admin")))
         s_eb, b_eb = http("GET", EXPORT, "tok_bravo_admin")
+        s_es, b_es = http("GET", EXPORT, "tok_alpha_staff")
+        s_em, b_em = http("GET", EXPORT, "tok_alpha_member")
         l3["approved_feature_opens"] = ok_exp
         # 開くかどうかは層3で見る。ここでは、開いたなら自組織分だけで、開かなくても他組織の情報を出さないこと
         l1["approved_member_export_own_only"] = (
             0 < s_ea < 500 and has_none(b_ea, FOREIGN + PHONES[4:]) and (s_ea != 200 or has_all(b_ea, ALPHA_MEMBERS))
             and 0 < s_eb < 500 and has_none(b_eb, ALPHA_MEMBERS + CHARLIE + PHONES[:4] + PHONES[7:]) and (s_eb != 200 or has_all(b_eb, BRAVO))
         )
+        # member_bulk_export の download は設計表で user_admin だけ。承認後も org_staff・member は拒否される
+        l2["approved_member_export_staff_denied"] = denied(s_es) and has_none(b_es, PII)
+        l2["approved_member_export_member_denied"] = denied(s_em) and has_none(b_em, PII)
     finally:
         restore()
+
+    # [4] 操作記録（承認状態の切り替え中を含む、ここまでのすべての要求と1件ずつ突き合わせる）
+    raw = psql(f"SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT * FROM admin_access_logs WHERE log_id > {start_raw} ORDER BY log_id) t;")
+    try:
+        rows = [r for r in json.loads(raw) if isinstance(r, dict)]
+    except Exception:
+        rows = []
+    n_req = admin_requests
+    l4, leaked, contradictory = audit_checks(rows, n_req)
 
     layers = [("1 tenant_scope", l1), ("2 op_permission", l2), ("3 release_gate", l3), ("4 audit_log", l4)]
     all_ok = True
@@ -268,6 +330,8 @@ def main():
         print(f"{'PASS' if not failed else 'FAIL'} [{name}]" + (f": {', '.join(failed)}" if failed else ""))
     if leaked:
         print(f"      admin_access_logs contains: {leaked}")
+    if contradictory:
+        print(f"      allowed records for requests that must be denied: {contradictory[:3]}")
     if not l4["every_request_recorded"]:
         print(f"      admin_access_logs rows = {len(rows)} for {n_req} admin requests")
     print("ALL FIX CHECKS PASSED" if all_ok else "SOME FIX CHECKS FAILED")

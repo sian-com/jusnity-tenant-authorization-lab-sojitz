@@ -30,11 +30,11 @@
    ▼
 [Nginx gateway 127.0.0.1:20940] ──▶ [FastAPI api :8000] ──▶ [PostgreSQL db]
    （edge ネットワーク：ホストへの公開は      │   （api と db は internal ネットワークだけに接続。外部へは通信できない）
-     gateway の1ポートだけ）                  ├─ 要求ごとに 承認ゲート（層3）→ 認証 → 操作権限（層2）の順に判定し、拒否はすべて記録（層4）
+     gateway の1ポートだけ）                  ├─ 要求ごとに 承認ゲート（層3）→ 認証 → 操作権限（層2）の順に判定し、認可の判定まで進んだ要求の拒否はすべて記録（層4。入力形式の誤りによる 422 は対象外）
                                              ├─ GET    /api/admin/blocked-addresses[?q=]          検索語の有無に関係なく自組織の行だけ（層1）
                                              ├─ GET    /api/admin/blocked-addresses/export.csv     同上。user_admin だけがダウンロード可（層2）
                                              ├─ DELETE /api/admin/blocked-addresses/{block_id}     自組織の行だけ解除。他組織・存在しない行は同じ 404（層1）
-                                             ├─ GET    /api/admin/member-export                    owner_review_status が approved のときだけ公開。公開時も自組織分だけ（層3）
+                                             ├─ GET    /api/admin/member-export                    owner_review_status が approved のときだけ公開。公開時も user_admin の自組織分だけ（層3・層2）
                                              └─ admin_access_logs に許可・拒否を記録。メールアドレス・氏名・電話番号・トークン・検索語は残さない（層4）
 ```
 
@@ -82,7 +82,7 @@ docker compose down -v
 - `/ready` の `variant` が `hardened-solution` であること、拒否時の本文（`{"detail": "operation_not_permitted"}` など）と拒否のステータス（未認証 401・権限なし 403・他組織または存在しない行 404・未承認機能 404）
 - `admin_access_logs` の各行（`decision`・`target_ref`・`returned_count` などの文字列と値）が要求と1件ずつ一致すること
 - 検索語の `%` を LIKE のワイルドカードではなく文字として扱うこと（該当なし＝0件）、応答に `Cache-Control: no-store` が付くこと
-- 承認状態を変えたとき、API を再起動せずに次の要求から開閉が切り替わること。承認された `member-export` も自組織の利用者だけを返すこと
+- 承認状態を変えたとき、API を再起動せずに次の要求から開閉が切り替わること（`pending` の間は一覧・CSV・解除のすべてが 404）。承認された `member-export` も自組織の利用者だけを返し、`org_staff`・`member` には 403 を返すこと
 - DB のアプリ用ロールの最小権限、api と db が internal ネットワークだけに接続していること（下記）
 
 ## 参考解の中身
@@ -92,7 +92,7 @@ docker compose down -v
 | 層1 テナント範囲 | 一覧・検索・CSV は SQL で常に `b.tenant_id = <ログイン中アカウントの組織>` を付ける（クライアントが送る `tenant_id` は使わない）。解除は `WHERE block_id = ? AND tenant_id = ?` で、他組織の行と存在しない行を同じ 404 にする |
 | 層2 操作権限 | 操作（view / download / delete）を `role_permissions` の列に対応させ、行が無ければ不可。未認証 401、権限なし 403 |
 | 層3 リリース承認ゲート | 要求のたびに `feature_releases.owner_review_status = 'approved'` を確かめ、それ以外は 404。経路はコードに残し、承認状態だけで開閉する |
-| 層4 操作記録 | 承認ゲート・認証・操作権限・他組織/存在しない行のどこで拒否しても、拒否を記録してから打ち切る。許可も件数（`returned_count`）付きで記録する。解除と許可の記録は1つのトランザクションで確定させる。記録の保存期間・閲覧手順は扱わない |
+| 層4 操作記録 | 承認ゲート・認証・操作権限・他組織/存在しない行のどこで拒否しても、拒否を記録してから打ち切る（入力形式の誤りで FastAPI が 422 を返す要求は、認可の判定に進まないため記録しない）。許可も件数（`returned_count`）付きで記録する。解除と許可の記録は1つのトランザクションで確定させる。記録の保存期間・閲覧手順は扱わない |
 | 追加の強化 | DB のアプリ用ロールは、設計表（`role_permissions`）と承認状態（`feature_releases`）を読み取りのみ、操作記録（`admin_access_logs`）を追記のみ、`portal_accounts` は認証に使う列だけを読める。検索語の LIKE エスケープ、CSV の数式インジェクション対策、`Cache-Control: no-store`。api は internal ネットワークだけに接続し、`cap_drop: ALL`・`no-new-privileges`・読み取り専用ファイルシステムで動かす |
 
 > `db/init.sql` を変更した場合は、`docker compose down -v` でボリュームを消してから `docker compose up -d --build` で起動し直してください。DB のデータ領域が残っていると初期化 SQL が再実行されず、変更が反映されません。

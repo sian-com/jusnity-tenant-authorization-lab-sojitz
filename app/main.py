@@ -116,7 +116,7 @@ def guard(
     operation: str,
     target_ref: str,
 ) -> dict:
-    """承認ゲート → 認証 → 操作権限 の順に判定し、拒否はすべて記録してから打ち切る。"""
+    """承認ゲート → 認証 → 操作権限 の順に判定し、拒否はすべて記録してから打ち切る（入力形式の誤りによる 422 はここに来ない）。"""
     actor = authenticate(conn, authorization)
     if not feature_released(conn, feature_key):
         record_audit(conn, actor, feature_key, operation, target_ref, "denied_feature_not_released", 0)

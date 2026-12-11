@@ -252,6 +252,15 @@ GATE_TOGGLED=1
 psql_admin "UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = '${BF}';" > /dev/null
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r20)" 404 "blocked_address_search after owner review set to pending (no restart)"
 expect_body r20 '{"detail": "feature_not_available"}'
+# pending の間は一覧だけでなく CSV ダウンロードと解除も閉じる（行は残る）
+expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses/export.csv" r20b)" 404 "blocked_address_search CSV while owner review is pending"
+expect_body r20b '{"detail": "feature_not_available"}'
+expect_code "$(req DELETE tok_alpha_admin "/api/admin/blocked-addresses/102" r20c)" 404 "blocked_address_search delete while owner review is pending"
+expect_body r20c '{"detail": "feature_not_available"}'
+if [[ "$(row_exists 102)" != "1" ]]; then
+  echo "FAIL: row 102 was deleted while blocked_address_search was pending owner review" >&2
+  exit 1
+fi
 psql_admin "UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = '${BF}';" > /dev/null
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r21)" 200 "blocked_address_search after re-approval (no restart)"
 expect_ids r21 "101,102,103"
@@ -262,6 +271,8 @@ expect_no_store r22
 expect_code "$(req GET tok_bravo_admin "/api/admin/member-export" r23)" 200 "approved member_bulk_export (bravo admin)"
 expect_code "$(req GET tok_alpha_staff "/api/admin/member-export" r24)" 403 "approved member_bulk_export (org_staff has no permission row)"
 expect_body r24 '{"detail": "operation_not_permitted"}'
+expect_code "$(req GET tok_alpha_member "/api/admin/member-export" r25)" 403 "approved member_bulk_export (member has no permission row)"
+expect_body r25 '{"detail": "operation_not_permitted"}'
 python3 - "$TMP_DIR/r22" "$TMP_DIR/r23" <<'PY'
 import csv, pathlib, sys
 want = {
@@ -276,7 +287,7 @@ for path, codes in want.items():
 PY
 psql_admin "UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = '${EF}';" > /dev/null
 GATE_TOGGLED=0
-echo "PASS [3]: pending feature = 404, gate follows owner_review_status per request without restart (approved->pending->approved), approved export is own-org only, app role cannot self-approve."
+echo "PASS [3]: pending feature = 404, gate follows owner_review_status per request without restart (approved->pending closes list/CSV/delete->approved), approved export is own-org only and user_admin only, app role cannot self-approve."
 
 echo "=== [4] Layer 4 (audit trail): every request above is recorded 1-to-1, allowed and denied, without PII or tokens ==="
 psql_admin "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_account_id, actor_tenant_id, feature_key, operation, target_ref, decision, returned_count FROM admin_access_logs WHERE log_id > ${start_max_id} ORDER BY log_id) t;" > "$TMP_DIR/audit.json"
@@ -306,10 +317,13 @@ expected = [
     (1, 1, EF, "download", "member_export", "denied_feature_not_released", 0),
     (None, None, EF, "download", "member_export", "denied_feature_not_released", 0),
     (1, 1, BF, "view", "list", "denied_feature_not_released", 0),
+    (1, 1, BF, "download", "export_all", "denied_feature_not_released", 0),
+    (1, 1, BF, "delete", "block:102", "denied_feature_not_released", 0),
     (1, 1, BF, "view", "list", "allowed", 3),
     (1, 1, EF, "download", "member_export", "allowed", 4),
     (4, 2, EF, "download", "member_export", "allowed", 3),
     (2, 1, EF, "download", "member_export", "denied_operation_not_permitted", 0),
+    (3, 1, EF, "download", "member_export", "denied_operation_not_permitted", 0),
 ]
 actual = [(r["actor_account_id"], r["actor_tenant_id"], r["feature_key"], r["operation"], r["target_ref"], r["decision"], r["returned_count"]) for r in rows]
 if actual != expected:
