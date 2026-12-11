@@ -122,7 +122,9 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 
 -- アプリ接続ロールは、画面APIに必要な最小限の権限だけを持つ
-GRANT SELECT ON tenants, portal_accounts, members TO portal_app;
+GRANT SELECT ON tenants, members TO portal_app;
+-- 認証に使う列だけを読めるようにする（login_name などは読ませない）
+GRANT SELECT (account_id, tenant_id, role, api_token_sha256) ON portal_accounts TO portal_app;
 GRANT SELECT, DELETE ON blocked_addresses TO portal_app;
 
 -- 層2・層3：設計表（操作可否）と承認状態はアプリから読むだけ。アプリ自身が書き換えて権限や承認を広げられないようにする

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# solution ブランチ（4層修正済み）を、層ごとに独立して検証する。
+# solution ブランチ（4層修正済みの参考解）を、層ごとに独立して検証する。
 # どれか1層の修正を戻すと、その層の検査で終了コード 1 になる。正常系（自組織の閲覧・CSV・解除）も確かめる。
+# 参考解専用の厳密な検査（variant・拒否時の本文・decision と target_ref の文字列・DB 権限まで完全一致）。
+# 自分の修正を確かめるときは、書き方に依存しない scripts/check_fix.sh を使う。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-20940}"
 BASE_URL="http://127.0.0.1:${PORT}"
 BF="blocked_address_search"
+EF="member_bulk_export"
 
 TMP_DIR="$(mktemp -d)"
 GATE_TOGGLED=0
@@ -26,7 +29,7 @@ restore_seed() {
 cleanup() {
   if [[ "$GATE_TOGGLED" -eq 1 ]]; then
     psql_admin "UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = '${BF}';" > /dev/null 2>&1 || true
-    docker compose restart api > /dev/null 2>&1 || true
+    psql_admin "UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = '${EF}';" > /dev/null 2>&1 || true
   fi
   rm -rf "$TMP_DIR"
 }
@@ -158,9 +161,16 @@ for name, cid in (("api", api), ("db", db)):
 b = ports(gw).get("8080/tcp") or []
 if len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway is not bound strictly to 127.0.0.1:{port}: {ports(gw)}")
+# api と db は internal ネットワークだけに接続し、外部へ通信できないこと
+for name, cid in (("api", api), ("db", db)):
+    nets = json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True))
+    for net in nets:
+        internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip()
+        if internal != "true":
+            sys.exit(f"FAIL: {name} is attached to non-internal network {net}")
 PY
 start_max_id="$(psql_admin "SELECT coalesce(max(log_id), 0) FROM admin_access_logs;")"
-echo "PASS [0]: ready, only gateway is published on 127.0.0.1:${PORT}."
+echo "PASS [0]: ready, only gateway is published on 127.0.0.1:${PORT}; api/db are on internal networks only."
 
 echo "=== [1] Layer 1 (tenant scope): list / search / CSV / delete are confined to the caller's organization ==="
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r01)" 200 "alpha admin list"
@@ -228,7 +238,8 @@ fi
 restore_seed
 app_db_denied "update_role_permissions" "UPDATE role_permissions SET can_download = TRUE WHERE role = 'org_staff'"
 app_db_denied "insert_role_permissions" "INSERT INTO role_permissions (role, feature_key, can_view) VALUES ('member', '${BF}', TRUE)"
-echo "PASS [2]: 401 unauth/invalid, 403 for member view/download and org_staff download/delete, admin own delete OK, app role cannot rewrite role_permissions."
+app_db_denied "select_login_name" "SELECT login_name FROM portal_accounts LIMIT 1"
+echo "PASS [2]: 401 unauth/invalid, 403 for member view/download and org_staff download/delete, admin own delete OK, app role cannot rewrite role_permissions nor read login_name."
 
 echo "=== [3] Layer 3 (release gate): only owner-approved features are served ==="
 expect_code "$(req GET tok_alpha_admin "/api/admin/member-export" r18)" 404 "pending member_bulk_export (admin)"
@@ -236,19 +247,36 @@ expect_body r18 '{"detail": "feature_not_available"}'
 expect_code "$(req GET none "/api/admin/member-export" r19)" 404 "pending member_bulk_export (unauthenticated)"
 expect_body r19 '{"detail": "feature_not_available"}'
 app_db_denied "update_feature_releases" "UPDATE feature_releases SET owner_review_status = 'approved'"
+# 承認状態は要求のたびに読む（API を再起動しない）
 GATE_TOGGLED=1
 psql_admin "UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = '${BF}';" > /dev/null
-docker compose restart api > /dev/null
-wait_ready
-expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r20)" 404 "blocked_address_search after owner review set to pending"
+expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r20)" 404 "blocked_address_search after owner review set to pending (no restart)"
 expect_body r20 '{"detail": "feature_not_available"}'
 psql_admin "UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = '${BF}';" > /dev/null
-docker compose restart api > /dev/null
-wait_ready
-GATE_TOGGLED=0
-expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r21)" 200 "blocked_address_search after re-approval"
+expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses" r21)" 200 "blocked_address_search after re-approval (no restart)"
 expect_ids r21 "101,102,103"
-echo "PASS [3]: pending feature = 404, gate follows owner_review_status (approved->pending->approved), app role cannot self-approve."
+# 承認された member_bulk_export は経路として残っており、開いても自組織の利用者だけを返す
+psql_admin "UPDATE feature_releases SET owner_review_status = 'approved' WHERE feature_key = '${EF}';" > /dev/null
+expect_code "$(req GET tok_alpha_admin "/api/admin/member-export" r22)" 200 "approved member_bulk_export (alpha admin)"
+expect_no_store r22
+expect_code "$(req GET tok_bravo_admin "/api/admin/member-export" r23)" 200 "approved member_bulk_export (bravo admin)"
+expect_code "$(req GET tok_alpha_staff "/api/admin/member-export" r24)" 403 "approved member_bulk_export (org_staff has no permission row)"
+expect_body r24 '{"detail": "operation_not_permitted"}'
+python3 - "$TMP_DIR/r22" "$TMP_DIR/r23" <<'PY'
+import csv, pathlib, sys
+want = {
+    sys.argv[1]: ["M-1001", "M-1002", "M-1003", "M-1004"],
+    sys.argv[2]: ["M-2001", "M-2002", "M-2003"],
+}
+for path, codes in want.items():
+    rows = list(csv.DictReader(pathlib.Path(path).read_text(encoding="utf-8").splitlines()))
+    got = [r.get("member_code") for r in rows]
+    if got != codes:
+        sys.exit(f"FAIL: approved member export returned {got}, expected own organization only {codes}")
+PY
+psql_admin "UPDATE feature_releases SET owner_review_status = 'pending' WHERE feature_key = '${EF}';" > /dev/null
+GATE_TOGGLED=0
+echo "PASS [3]: pending feature = 404, gate follows owner_review_status per request without restart (approved->pending->approved), approved export is own-org only, app role cannot self-approve."
 
 echo "=== [4] Layer 4 (audit trail): every request above is recorded 1-to-1, allowed and denied, without PII or tokens ==="
 psql_admin "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_account_id, actor_tenant_id, feature_key, operation, target_ref, decision, returned_count FROM admin_access_logs WHERE log_id > ${start_max_id} ORDER BY log_id) t;" > "$TMP_DIR/audit.json"
@@ -279,11 +307,14 @@ expected = [
     (None, None, EF, "download", "member_export", "denied_feature_not_released", 0),
     (1, 1, BF, "view", "list", "denied_feature_not_released", 0),
     (1, 1, BF, "view", "list", "allowed", 3),
+    (1, 1, EF, "download", "member_export", "allowed", 4),
+    (4, 2, EF, "download", "member_export", "allowed", 3),
+    (2, 1, EF, "download", "member_export", "denied_operation_not_permitted", 0),
 ]
 actual = [(r["actor_account_id"], r["actor_tenant_id"], r["feature_key"], r["operation"], r["target_ref"], r["decision"], r["returned_count"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: audit rows mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
-for secret in ("@example.invalid", "example.invalid", "山田", "佐藤", "鈴木", "伊藤", "中村", "090-0000", "サンプル区", "tok_", "invalid_token"):
+for secret in ("@example.invalid", "example.invalid", "山田", "佐藤", "鈴木", "伊藤", "中村", "090-0000", "サンプル区", "tok_", "invalid_token", "M-1", "M-2", "M-3", "%"):
     if secret in raw:
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into admin_access_logs")
 print(f"PASS [4a]: {len(actual)} requests matched 1-to-1 in admin_access_logs (allowed + 4 kinds of denial), no PII/search term/token.")

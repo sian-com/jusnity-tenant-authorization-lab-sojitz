@@ -11,6 +11,8 @@ services:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     networks:
       - backend
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -26,9 +28,17 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    # api は内部ネットワークだけに接続し、外部へは通信できないようにする。権限の追加・書き込みも閉じる
     networks:
       - frontend
       - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
 
   gateway:
     image: nginx:1.27-alpine
@@ -40,9 +50,15 @@ services:
     ports:
       - "127.0.0.1:${LAB_PORT:-20940}:8080"
     networks:
+      - edge
       - frontend
+    security_opt:
+      - no-new-privileges:true
 
 networks:
+  # ホストへのポート公開に使うのは gateway だけが接続する edge のみ
+  edge:
   frontend:
+    internal: true
   backend:
     internal: true

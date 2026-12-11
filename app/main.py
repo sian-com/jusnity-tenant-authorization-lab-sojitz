@@ -210,14 +210,17 @@ def delete_blocked(
     target = f"block:{block_id}"
     with get_conn() as conn:
         actor = guard(conn, authorization, BLOCK_FEATURE, "delete", target)
-        row = conn.execute(
-            "DELETE FROM blocked_addresses WHERE block_id = %s AND tenant_id = %s RETURNING block_id",
-            (block_id, actor["tenant_id"]),
-        ).fetchone()
+        # 解除と許可の記録は1つのトランザクションで確定させる（記録に失敗したら解除も取り消す）
+        with conn.transaction():
+            row = conn.execute(
+                "DELETE FROM blocked_addresses WHERE block_id = %s AND tenant_id = %s RETURNING block_id",
+                (block_id, actor["tenant_id"]),
+            ).fetchone()
+            if row is not None:
+                record_audit(conn, actor, BLOCK_FEATURE, "delete", target, "allowed", 1)
         if row is None:
             record_audit(conn, actor, BLOCK_FEATURE, "delete", target, "denied_not_found_or_other_tenant", 0)
             raise Denied(404, "not_found")
-        record_audit(conn, actor, BLOCK_FEATURE, "delete", target, "allowed", 1)
     return JSONResponse({"deleted": row["block_id"]}, headers=NO_STORE)
 
 
