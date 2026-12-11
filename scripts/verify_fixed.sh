@@ -168,8 +168,9 @@ expect_ids r01 "101,102,103"
 expect_no_store r01
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses?q=example.invalid" r02)" 200 "alpha admin search"
 expect_ids r02 "101,102,103"
+# 検索語の % は LIKE のワイルドカードではなく文字として扱う（該当なし＝0件）。他組織の行は出ない
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses?q=%25" r03)" 200 "alpha admin wildcard search"
-expect_ids r03 "101,102,103"
+expect_ids r03 ""
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses?q=M-2001" r04)" 200 "alpha admin search for another org's member code"
 expect_ids r04 ""
 expect_code "$(req GET tok_alpha_admin "/api/admin/blocked-addresses?tenant_id=2" r05)" 200 "alpha admin with client-supplied tenant_id"
@@ -196,7 +197,7 @@ if [[ "$(row_exists 203)" != "1" ]]; then
 fi
 expect_code "$(req DELETE tok_alpha_admin "/api/admin/blocked-addresses/999999" r09)" 404 "alpha admin deleting non-existent row"
 expect_body r09 '{"detail": "not_found"}'
-echo "PASS [1]: own-org rows only for list/search(q, %, other code, tenant_id param)/CSV; cross-org delete = 404 identical to non-existent, row kept."
+echo "PASS [1]: own-org rows only for list/search(q, literal %, other code, tenant_id param)/CSV; cross-org delete = 404 identical to non-existent, row kept."
 
 echo "=== [2] Layer 2 (operation permissions): role_permissions is enforced, deny by default ==="
 expect_code "$(req GET none "/api/admin/blocked-addresses" r10)" 401 "unauthenticated list"
@@ -259,7 +260,7 @@ BF, EF = "blocked_address_search", "member_bulk_export"
 expected = [
     (1, 1, BF, "view", "list", "allowed", 3),
     (1, 1, BF, "view", "search", "allowed", 3),
-    (1, 1, BF, "view", "search", "allowed", 3),
+    (1, 1, BF, "view", "search", "allowed", 0),
     (1, 1, BF, "view", "search", "allowed", 0),
     (1, 1, BF, "view", "list", "allowed", 3),
     (4, 2, BF, "view", "search", "allowed", 3),
