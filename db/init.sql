@@ -118,5 +118,16 @@ CREATE TABLE admin_access_logs (
     returned_count INTEGER NOT NULL DEFAULT 0
 );
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO portal_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO portal_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+-- アプリ接続ロールは、画面APIに必要な最小限の権限だけを持つ
+GRANT SELECT ON tenants, portal_accounts, members TO portal_app;
+GRANT SELECT, DELETE ON blocked_addresses TO portal_app;
+
+-- 層2・層3：設計表（操作可否）と承認状態はアプリから読むだけ。アプリ自身が書き換えて権限や承認を広げられないようにする
+GRANT SELECT ON role_permissions, feature_releases TO portal_app;
+
+-- 層4：操作記録は追記（INSERT）のみ。アプリロールからの閲覧・改ざん・削除は拒否する
+GRANT INSERT (actor_account_id, actor_tenant_id, feature_key, operation, target_ref, decision, returned_count) ON admin_access_logs TO portal_app;
+GRANT USAGE ON SEQUENCE admin_access_logs_log_id_seq TO portal_app;
